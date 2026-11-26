@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Give100 — Micro-Relief Platform</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      max-width: 560px;
+      margin: 24px auto;
+      padding: 0 16px;
+      line-height: 1.5;
+      background: #0f172a;
+      color: #f8fafc;
+    }
+    .card {
+      background: #1e293b;
+      border-radius: 12px;
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+    input, button {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 10px 12px;
+      margin-top: 8px;
+      border-radius: 8px;
+      border: 1px solid #334155;
+      font-size: 15px;
+    }
+    input {
+      background: #0f172a;
+      color: #f8fafc;
+    }
+    button {
+      background: #2563eb;
+      color: #fff;
+      border: none;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: #334155;
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    .status {
+      margin-top: 10px;
+      font-size: 14px;
+      color: #93c5fd;
+      white-space: pre-line;
+    }
+    .row {
+      display: flex;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <h1>Give100</h1>
+
+  <!-- Auth Section -->
+  <div id="auth-card" class="card">
+    <h2>Sign In or Create Account</h2>
+    <input id="name-input" type="text" placeholder="Full name (for new accounts)" />
+    <input id="email-input" type="email" placeholder="Email address" />
+    <input id="password-input" type="password" placeholder="Password (6+ chars)" />
+    <div class="row">
+      <button id="login-btn" type="button">Sign In</button>
+      <button id="signup-btn" type="button" class="secondary">Sign Up</button>
+    </div>
+    <button id="google-btn" type="button" class="secondary">Continue with Google</button>
+    <div id="auth-status" class="status"></div>
+  </div>
+
+  <!-- Dashboard Section -->
+  <div id="app-card" class="card" style="display: none;">
+    <h2 id="welcome-title">Welcome</h2>
+    <p><strong>Role:</strong> <span id="user-role">-</span></p>
+    <p><strong>Badge Tier:</strong> <span id="user-badge">-</span></p>
+    <p><strong>Weekly Count (max 2):</strong> <span id="weekly-count">0</span></p>
+    <p><strong>Cooldown Until:</strong> <span id="cooldown-text">None</span></p>
+
+    <div class="row">
+      <button id="give-100-btn" type="button">Give ₦100</button>
+      <button id="claim-100-btn" type="button" class="secondary">Claim ₦100</button>
+    </div>
+    <button id="logout-btn" type="button" class="secondary">Sign Out</button>
+    <div id="app-status" class="status"></div>
+  </div>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
+    import {
+      getAuth,
+      onAuthStateChanged,
+      signInWithEmailAndPassword,
+      createUserWithEmailAndPassword,
+      GoogleAuthProvider,
+      signInWithPopup,
+      signOut
+    } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js";
+    import {
+      getFirestore,
+      doc,
+      getDoc,
+      setDoc,
+      collection,
+      runTransaction,
+      serverTimestamp,
+      Timestamp
+    } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js";
+
+    const firebaseConfig = {
+      apiKey: "AIzaSyCrwjplqUwWJ8TI4V96_p3KEmVNIhslAMs",
+      authDomain: "give100-platform.firebaseapp.com",
+      projectId: "give100-platform",
+      storageBucket: "give100-platform.firebasestorage.app",
+      messagingSenderId: "440084491116",
+      appId: "1:440084491116:web:a11a547d9e9e744fae2149",
+      measurementId: "G-X5EFFTDK9N"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+    const db = getFirestore(app);
+    const googleProvider = new GoogleAuthProvider();
+
+    const authCard = document.getElementById("auth-card");
+    const appCard = document.getElementById("app-card");
+    const authStatus = document.getElementById("auth-status");
+    const appStatus = document.getElementById("app-status");
+
+    const nameInput = document.getElementById("name-input");
+    const emailInput = document.getElementById("email-input");
+    const passwordInput = document.getElementById("password-input");
+
+    const welcomeTitle = document.getElementById("welcome-title");
+    const userRoleEl = document.getElementById("user-role");
+    const userBadgeEl = document.getElementById("user-badge");
+    const weeklyCountEl = document.getElementById("weekly-count");
+    const cooldownTextEl = document.getElementById("cooldown-text");
+    const giveBtn = document.getElementById("give-100-btn");
+    const claimBtn = document.getElementById("claim-100-btn");
+
+    const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+    const COOLDOWN_90_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
+
+    async function ensureUserProfile(user, customName = "") {
+      const userRef = doc(db, "users", user.uid);
+      const snap = await getDoc(userRef);
+
+      if (!snap.exists()) {
+        await setDoc(userRef, {
+          displayName: customName.trim() || user.displayName || "Give100 Member",
+          email: user.email || "",
+          role: "member",
+          badgeTier: "none",
+          weeklyReliefCount: 0,
+          lastReliefAt: null,
+          cooldownUntil: null,
+          createdAt: serverTimestamp()
+        });
+      }
+
+      const freshSnap = await getDoc(userRef);
+      renderUserProfile(freshSnap.data());
+    }
+
+    function computeEffectiveWeeklyCount(data, nowMs) {
+      const rawCount = Number(data.weeklyReliefCount || 0);
+      const lastReliefDate = data.lastReliefAt?.toDate ? data.lastReliefAt.toDate() : null;
+      if (!lastReliefDate) return 0;
+      return (nowMs - lastReliefDate.getTime()) >= WEEK_MS ? 0 : rawCount;
+    }
+
+    function renderUserProfile(data) {
+      if (!data) return;
+      const nowMs = Date.now();
+      const effectiveWeekly = computeEffectiveWeeklyCount(data, nowMs);
+      const cooldownDate = data.cooldownUntil?.toDate ? data.cooldownUntil.toDate() : null;
+      const onCooldown = cooldownDate && cooldownDate.getTime() > nowMs;
+
+      welcomeTitle.textContent = `Hi, ${data.displayName || "Member"}`;
+      userRoleEl.textContent = data.role || "member";
+      userBadgeEl.textContent = data.badgeTier || "none";
+      weeklyCountEl.textContent = `${effectiveWeekly}`;
+      cooldownTextEl.textContent = cooldownDate ? cooldownDate.toLocaleDateString() : "None";
+
+      const blocked = onCooldown || effectiveWeekly >= 2;
+      giveBtn.disabled = blocked;
+      claimBtn.disabled = blocked;
+    }
+
+    async function recordReliefAction(type) {
+      const user = auth.currentUser;
+      if (!user) return;
+
+      appStatus.textContent = `Processing ₦100 ${type}...`;
+      const userRef = doc(db, "users", user.uid);
+      const logRef = doc(collection(db, "relief_logs"));
+
+      try {
+        await runTransaction(db, async (transaction) => {
+          const userDoc = await transaction.get(userRef);
+          if (!userDoc.exists()) {
+            throw new Error("User profile not found.");
+          }
+
+          const data = userDoc.data();
+          const now = new Date();
+          const nowMs = now.getTime();
+
+          const cooldownDate = data.cooldownUntil?.toDate ? data.cooldownUntil.toDate() : null;
+          if (cooldownDate && cooldownDate.getTime() > nowMs) {
+            throw new Error(`Active until ${cooldownDate.toLocaleDateString()}.`);
+          }
+
+          const currentWeekly = computeEffectiveWeeklyCount(data, nowMs);
+          if (currentWeekly >= 2) {
+            throw new Error("Weekly limit of 2 actions reached.");
+          }
+
+          const nextWeekly = currentWeekly + 1;
+          const nextBadge =
+            nextWeekly >= 2 ? "badge_2" :
+            data.badgeTier === "badge_2" ? "badge_2" : "badge_1";
+
+          const nextCooldown =
+            nextWeekly >= 2
+              ? Timestamp.fromDate(new Date(nowMs + COOLDOWN_90_DAYS_MS))
+              : (data.cooldownUntil ?? null);
+
+          transaction.update(userRef, {
+            weeklyReliefCount: nextWeekly,
+            lastReliefAt: serverTimestamp(),
+            cooldownUntil: nextCooldown,
+            badgeTier: nextBadge
+          });
+
+          transaction.set(logRef, {
+            userId: user.uid,
+            amount: 100,
+            type,
+            createdAt: serverTimestamp()
+          });
+        });
+
+        const updatedSnap = await getDoc(userRef);
+        renderUserProfile(updatedSnap.data());
+        appStatus.textContent = `Recorded ₦100 (${type}) successfully.`;
+      } catch (err) {
+        appStatus.textContent = err.message || "Could not complete action.";
+      }
+    }
+
+    document.getElementById("login-btn").addEventListener("click", async () => {
+      authStatus.textContent = "Signing in...";
+      try {
+        await signInWithEmailAndPassword(auth, emailInput.value.trim(), passwordInput.value);
+        authStatus.textContent = "";
+      } catch (err) {
+        authStatus.textContent = err.message;
+      }
+    });
+
+    document.getElementById("signup-btn").addEventListener("click", async () => {
+      authStatus.textContent = "Creating account...";
+      try {
+        const cred = await createUserWithEmailAndPassword(
+          auth,
+          emailInput.value.trim(),
+          passwordInput.value
+        );
+        await ensureUserProfile(cred.user, nameInput.value);
+        authStatus.textContent = "";
+      } catch (err) {
+        authStatus.textContent = err.message;
+      }
+    });
+
+    document.getElementById("google-btn").addEventListener("click", async () => {
+      authStatus.textContent = "Connecting Google...";
+      try {
+        const cred = await signInWithPopup(auth, googleProvider);
+        await ensureUserProfile(cred.user, nameInput.value);
+        authStatus.textContent = "";
+      } catch (err) {
+        authStatus.textContent = err.message;
+      }
+    });
+
+    document.getElementById("logout-btn").addEventListener("click", async () => {
+      await signOut(auth);
+      appStatus.textContent = "";
+    });
+
+    giveBtn.addEventListener("click", () => recordReliefAction("give"));
+    claimBtn.addEventListener("click", () => recordReliefAction("claim"));
+
+    onAuthStateChanged(auth, async (user) => {
+      if (user) {
+        authCard.style.display = "none";
+        appCard.style.display = "block";
+        await ensureUserProfile(user, nameInput.value);
+      } else {
+        authCard.style.display = "block";
+        appCard.style.display = "none";
+      }
+    });
+  </script>
+</body>
+</html>
